@@ -64,7 +64,7 @@ const verifySuperAdminOrToken = async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, JWT_SECRET);
-    if (decoded.role !== 'superadmin' && decoded.role !== 'owner') {
+    if (!['superadmin', 'owner', 'admin'].includes(decoded.role)) {
       return res.status(403).json({ success: false, message: 'SuperAdmin privilege required.' });
     }
 
@@ -74,6 +74,25 @@ const verifySuperAdminOrToken = async (req, res, next) => {
     return res.status(401).json({ success: false, message: 'Invalid or expired token.', error: err.message });
   }
 };
+
+// Helper: Purge orphaned GridFS chunks and stale temp chunks
+async function purgeOrphanedStorage() {
+  try {
+    const db = mongoose.connection.db;
+    if (!db) return;
+
+    // 1. Delete stale temp chunks older than 2 hours
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await VaultTempChunk.deleteMany({ createdAt: { $lt: twoHoursAgo } });
+
+    // 2. Delete any GridFS chunks whose parent file document no longer exists
+    const validFiles = await db.collection('vault_files.files').find({}, { projection: { _id: 1 } }).toArray();
+    const validIds = validFiles.map((f) => f._id);
+    await db.collection('vault_files.chunks').deleteMany({ files_id: { $nin: validIds } });
+  } catch (err) {
+    console.warn('Orphan storage cleanup notice:', err.message);
+  }
+}
 
 // Helper: Resolve existing file on disk across multiple candidate paths
 function resolveLocalPath(file) {
@@ -101,9 +120,10 @@ function resolveLocalPath(file) {
 router.post(
   '/chunk-upload',
   authenticateAdmin,
-  authorizeRoles('superadmin'),
+  authorizeRoles('superadmin', 'owner', 'admin'),
   upload.single('chunkFile'),
   async (req, res) => {
+    let activeGridfsId = null;
     try {
       const {
         uploadId,
@@ -143,18 +163,21 @@ router.post(
         });
       }
 
-      // 1. Persist chunk into MongoDB buffer (enables cross-container serverless synchronization)
-      await VaultTempChunk.findOneAndUpdate(
-        { uploadId, chunkIndex: index },
-        {
-          uploadId,
-          chunkIndex: index,
-          data: chunkBuffer,
-          size: chunkBuffer.length,
-          createdAt: new Date(),
-        },
-        { upsert: true, new: true }
-      );
+      // 1. For single-chunk files or intermediate chunks, persist into MongoDB temp buffer
+      //    (If index === total - 1, we keep the current chunk in memory so we don't even need to write it to VaultTempChunk first)
+      if (index < total - 1) {
+        await VaultTempChunk.findOneAndUpdate(
+          { uploadId, chunkIndex: index },
+          {
+            uploadId,
+            chunkIndex: index,
+            data: chunkBuffer,
+            size: chunkBuffer.length,
+            createdAt: new Date(),
+          },
+          { upsert: true, new: true }
+        );
+      }
 
       // 2. Also write to local disk directory if writable
       const sessionDir = path.join(TEMP_CHUNKS_DIR, uploadId);
@@ -170,16 +193,22 @@ router.post(
 
       // Check if this was the last chunk
       if (index === total - 1) {
-        // Verify all chunks from 0 to total - 1 exist in MongoDB or on disk
-        const storedChunks = await VaultTempChunk.find({ uploadId }).sort({ chunkIndex: 1 });
-        if (storedChunks.length < total) {
+        // Verify all previous chunks (0 to total - 2) exist in MongoDB
+        const previousStoredCount = total > 1 ? await VaultTempChunk.countDocuments({ uploadId, chunkIndex: { $lt: total - 1 } }) : 0;
+        if (previousStoredCount < total - 1) {
+          // Store this last chunk too since earlier chunks are still in flight
+          await VaultTempChunk.findOneAndUpdate(
+            { uploadId, chunkIndex: index },
+            { uploadId, chunkIndex: index, data: chunkBuffer, size: chunkBuffer.length, createdAt: new Date() },
+            { upsert: true, new: true }
+          );
           return res.json({
             success: true,
             isComplete: false,
             message: `Chunk ${index + 1}/${total} stored. Waiting for remaining chunks.`,
             chunkIndex: index,
             totalChunks: total,
-            chunksReceived: storedChunks.length,
+            chunksReceived: previousStoredCount + 1,
           });
         }
 
@@ -190,8 +219,21 @@ router.post(
         const finalFilePath = path.join(VAULT_DIR, storedName);
 
         // Upload to MongoDB GridFS for permanent, serverless-proof cloud persistence
+        // Stream one chunk at a time and immediately delete each temp chunk from VaultTempChunk
+        // so peak storage is 1x file size (never 2x) and RAM usage is 1 chunk (never full file).
         const bucket = getGridFSBucket();
         let gridfsId = null;
+        let localWriteStream = null;
+        let localDiskSaved = false;
+
+        try {
+          localWriteStream = fs.createWriteStream(finalFilePath);
+          localWriteStream.on('error', () => {
+            localWriteStream = null;
+          });
+        } catch (_) {
+          localWriteStream = null;
+        }
 
         if (bucket) {
           const gridUploadStream = bucket.openUploadStream(storedName, {
@@ -204,38 +246,67 @@ router.post(
             },
           });
           gridfsId = gridUploadStream.id;
+          activeGridfsId = gridfsId;
 
-          // Write all chunks in sequential order into GridFS
-          for (let i = 0; i < total; i++) {
-            const chunk = storedChunks[i];
-            gridUploadStream.write(chunk.data);
-          }
-          gridUploadStream.end();
-
-          await new Promise((resolve, reject) => {
+          const finishPromise = new Promise((resolve, reject) => {
             gridUploadStream.on('finish', resolve);
             gridUploadStream.on('error', reject);
           });
-        }
 
-        // Also save to local disk if directory is writable (for ultra-fast zero-latency local caching)
-        let localDiskSaved = false;
-        try {
-          const writeStream = fs.createWriteStream(finalFilePath);
           for (let i = 0; i < total; i++) {
-            writeStream.write(storedChunks[i].data);
+            let dataBuf = null;
+            if (i === total - 1) {
+              dataBuf = chunkBuffer;
+            } else {
+              const tempDoc = await VaultTempChunk.findOne({ uploadId, chunkIndex: i });
+              if (!tempDoc || !tempDoc.data) {
+                throw new Error(`Missing chunk ${i} during final assembly.`);
+              }
+              dataBuf = tempDoc.data;
+              // Immediately free temp chunk space in MongoDB before writing to GridFS
+              await VaultTempChunk.deleteOne({ _id: tempDoc._id });
+            }
+
+            if (!gridUploadStream.write(dataBuf)) {
+              await new Promise((resolve) => gridUploadStream.once('drain', resolve));
+            }
+            if (localWriteStream) {
+              localWriteStream.write(dataBuf);
+            }
           }
-          writeStream.end();
-          await new Promise((resolve, reject) => {
-            writeStream.on('finish', resolve);
-            writeStream.on('error', reject);
-          });
-          localDiskSaved = true;
-        } catch (diskWriteErr) {
-          console.warn('Local disk write skipped in serverless environment:', diskWriteErr.message);
+
+          gridUploadStream.end();
+          await finishPromise;
+        } else if (localWriteStream) {
+          for (let i = 0; i < total; i++) {
+            let dataBuf = null;
+            if (i === total - 1) {
+              dataBuf = chunkBuffer;
+            } else {
+              const tempDoc = await VaultTempChunk.findOne({ uploadId, chunkIndex: i });
+              if (tempDoc && tempDoc.data) {
+                dataBuf = tempDoc.data;
+                await VaultTempChunk.deleteOne({ _id: tempDoc._id });
+              }
+            }
+            if (dataBuf) localWriteStream.write(dataBuf);
+          }
         }
 
-        // Clean up temporary chunks from MongoDB and disk
+        if (localWriteStream) {
+          try {
+            localWriteStream.end();
+            await new Promise((resolve, reject) => {
+              localWriteStream.on('finish', resolve);
+              localWriteStream.on('error', reject);
+            });
+            localDiskSaved = true;
+          } catch (diskWriteErr) {
+            console.warn('Local disk write skipped in serverless environment:', diskWriteErr.message);
+          }
+        }
+
+        // Clean up any remaining temporary chunks from MongoDB and disk
         try {
           await VaultTempChunk.deleteMany({ uploadId });
           if (fs.existsSync(sessionDir)) {
@@ -283,6 +354,13 @@ router.post(
       });
     } catch (err) {
       console.error('Chunk Upload Error:', err);
+      // Roll back partial GridFS stream if assembly failed mid-stream
+      if (activeGridfsId && mongoose.connection.db) {
+        try {
+          await mongoose.connection.db.collection('vault_files.chunks').deleteMany({ files_id: activeGridfsId });
+          await mongoose.connection.db.collection('vault_files.files').deleteOne({ _id: activeGridfsId });
+        } catch (_) {}
+      }
       return res.status(500).json({
         success: false,
         message: 'Failed to process file chunk.',
@@ -297,7 +375,7 @@ router.post(
  * @desc    List all files in the SuperAdmin Vault with search, status, & stats
  * @access  SuperAdmin Only
  */
-router.get('/files', authenticateAdmin, authorizeRoles('superadmin'), async (req, res) => {
+router.get('/files', authenticateAdmin, authorizeRoles('superadmin', 'owner', 'admin'), async (req, res) => {
   try {
     const { search, extension, page = 1, limit = 50 } = req.query;
     const query = {};
@@ -465,7 +543,7 @@ router.get('/download/:id', verifySuperAdminOrToken, async (req, res) => {
  * @desc    Delete a file from disk, GridFS, and database
  * @access  SuperAdmin Only
  */
-router.delete('/files/:id', authenticateAdmin, authorizeRoles('superadmin'), async (req, res) => {
+router.delete('/files/:id', authenticateAdmin, authorizeRoles('superadmin', 'owner', 'admin'), async (req, res) => {
   try {
     const file = await FileVault.findById(req.params.id);
     if (!file) {
@@ -482,26 +560,53 @@ router.delete('/files/:id', authenticateAdmin, authorizeRoles('superadmin'), asy
       }
     }
 
-    // Remove from GridFS if stored
+    // Remove from GridFS directly and thoroughly (both by gridfsId and storedName)
+    const db = mongoose.connection.db;
     const bucket = getGridFSBucket();
-    if (bucket && file.gridfsId) {
+    const targetGridIds = [];
+
+    if (file.gridfsId) {
       try {
-        await bucket.delete(new mongoose.Types.ObjectId(file.gridfsId));
-      } catch (e) {
-        console.warn('Failed to remove GridFS file by ID:', e.message);
-      }
-    } else if (bucket && file.storedName) {
+        targetGridIds.push(new mongoose.Types.ObjectId(file.gridfsId));
+      } catch (_) {}
+    }
+
+    if (db && file.storedName) {
       try {
-        const found = await bucket.find({ filename: file.storedName }).toArray();
-        for (const g of found) {
-          await bucket.delete(g._id);
+        const matchingFiles = await db
+          .collection('vault_files.files')
+          .find({ filename: file.storedName }, { projection: { _id: 1 } })
+          .toArray();
+        for (const mf of matchingFiles) {
+          if (!targetGridIds.some((id) => id.equals(mf._id))) {
+            targetGridIds.push(mf._id);
+          }
         }
       } catch (e) {
-        console.warn('Failed to remove GridFS file by name:', e.message);
+        console.warn('Failed to lookup GridFS file by storedName:', e.message);
+      }
+    }
+
+    if (db && targetGridIds.length > 0) {
+      try {
+        await Promise.all([
+          db.collection('vault_files.chunks').deleteMany({ files_id: { $in: targetGridIds } }),
+          db.collection('vault_files.files').deleteMany({ _id: { $in: targetGridIds } }),
+        ]);
+      } catch (e) {
+        console.warn('Direct GridFS collection delete notice:', e.message);
+        if (bucket) {
+          for (const gId of targetGridIds) {
+            await bucket.delete(gId).catch(() => {});
+          }
+        }
       }
     }
 
     await FileVault.findByIdAndDelete(req.params.id);
+
+    // Opportunistically purge any orphaned chunks in the background
+    purgeOrphanedStorage().catch(() => {});
 
     res.json({
       success: true,
@@ -518,7 +623,7 @@ router.delete('/files/:id', authenticateAdmin, authorizeRoles('superadmin'), asy
  * @desc    Cancel in-progress upload and clean up temporary chunk buffers
  * @access  SuperAdmin Only
  */
-router.post('/cancel-upload', authenticateAdmin, authorizeRoles('superadmin'), async (req, res) => {
+router.post('/cancel-upload', authenticateAdmin, authorizeRoles('superadmin', 'owner', 'admin'), async (req, res) => {
   try {
     const { uploadId } = req.body;
     if (!uploadId) {
@@ -534,6 +639,9 @@ router.post('/cancel-upload', authenticateAdmin, authorizeRoles('superadmin'), a
       await fs.promises.rm(sessionDir, { recursive: true, force: true });
     }
 
+    // Also clean up any orphaned GridFS chunks
+    await purgeOrphanedStorage();
+
     res.json({ success: true, message: 'Temporary upload chunks cleaned up successfully.' });
   } catch (err) {
     console.error('Cancel Upload Error:', err);
@@ -546,8 +654,9 @@ router.post('/cancel-upload', authenticateAdmin, authorizeRoles('superadmin'), a
  * @desc    Sync any local files into GridFS for permanent cloud persistence
  * @access  SuperAdmin Only
  */
-router.post('/sync-local', authenticateAdmin, authorizeRoles('superadmin'), async (req, res) => {
+router.post('/sync-local', authenticateAdmin, authorizeRoles('superadmin', 'owner', 'admin'), async (req, res) => {
   try {
+    await purgeOrphanedStorage();
     const bucket = getGridFSBucket();
     if (!bucket) {
       return res.status(500).json({ success: false, message: 'GridFS bucket not available.' });

@@ -114,8 +114,12 @@ router.post('/login', async (req, res) => {
       }
 
       if (isMatch) {
-        user.lastLogin = new Date();
-        await user.save();
+        try {
+          user.lastLogin = new Date();
+          await user.save();
+        } catch (saveErr) {
+          console.warn('Non-fatal lastLogin update warning:', saveErr.message);
+        }
 
         const instData = user.instituteId;
         const token = jwt.sign(

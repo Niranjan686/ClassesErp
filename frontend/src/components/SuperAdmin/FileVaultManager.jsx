@@ -204,9 +204,19 @@ const FileVaultManager = () => {
 
             chunkSuccess = true;
           } catch (retryErr) {
-            console.warn(`Chunk ${i + 1} attempt ${uploadAttempt} failed:`, retryErr.message);
-            if (uploadAttempt >= 3) {
-              throw new Error(`Failed to upload chunk ${i + 1} after 3 attempts: ${retryErr.message}`);
+            const backendDetail =
+              retryErr.response?.data?.error ||
+              retryErr.response?.data?.message ||
+              retryErr.message;
+            console.warn(`Chunk ${i + 1} attempt ${uploadAttempt} failed:`, backendDetail);
+
+            const isNonRetryable =
+              backendDetail?.includes('space quota') ||
+              retryErr.response?.status === 401 ||
+              retryErr.response?.status === 403;
+
+            if (isNonRetryable || uploadAttempt >= 3) {
+              throw new Error(`Chunk ${i + 1} upload failed: ${backendDetail}`);
             }
             await new Promise((res) => setTimeout(res, 1000)); // Wait 1 sec before retrying
           }
@@ -234,6 +244,7 @@ const FileVaultManager = () => {
       fetchVaultFiles();
     } catch (err) {
       console.error('Upload Error:', err);
+      await api.post('/vault/cancel-upload', { uploadId }).catch(() => {});
       showToast(err.message || 'Error occurred during chunk upload.', 'error');
       setUploading(false);
     }
@@ -337,11 +348,13 @@ const FileVaultManager = () => {
     try {
       const res = await api.delete(`/vault/files/${file._id}`);
       if (res.data.success) {
+        setFiles((prev) => prev.filter((f) => f._id !== file._id));
         showToast(`'${file.fileName}' deleted successfully.`, 'success');
         fetchVaultFiles();
       }
     } catch (err) {
-      showToast(err.response?.data?.message || 'Failed to delete file.', 'error');
+      const errMsg = err.response?.data?.error || err.response?.data?.message || err.message || 'Failed to delete file.';
+      showToast(errMsg, 'error');
     }
   };
 
