@@ -40,9 +40,9 @@ const FileVaultManager = () => {
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
 
   // Upload Configuration & State
-  // Default 2MB per chunk with 4x parallel streams stays safely under Vercel's 4.5MB HTTP/2 limit while saturating bandwidth
-  const [chunkSizeMB, setChunkSizeMB] = useState(2);
-  const [parallelStreams, setParallelStreams] = useState(4); // 4x concurrent turbo streams
+  // Default 1MB per chunk with 2x dual streams avoids Vercel cold-start storms & Atlas M0 throttling on 250MB+ files
+  const [chunkSizeMB, setChunkSizeMB] = useState(1);
+  const [parallelStreams, setParallelStreams] = useState(2); // 2x dual-stream turbo default
   const [uploadFormat, setUploadFormat] = useState('raw'); // 'raw' | 'binary' | 'base64'
   const [selectedFile, setSelectedFile] = useState(null);
   const [fileDescription, setFileDescription] = useState('');
@@ -57,10 +57,12 @@ const FileVaultManager = () => {
   const [etaTime, setEtaTime] = useState('');
   const [isDragOver, setIsDragOver] = useState(false);
 
-  // References for pause/cancel controls across async chunk loops
+  // References for pause/cancel controls & completed chunk tracking across async chunk loops
   const pauseRef = useRef(false);
   const cancelRef = useRef(false);
   const activeUploadIdRef = useRef(null);
+  const completedChunksRef = useRef(new Set());
+  const uploadedBytesRef = useRef(0);
   const fileInputRef = useRef(null);
 
   const showToast = (message, type = 'success') => {
@@ -138,31 +140,34 @@ const FileVaultManager = () => {
     cancelRef.current = false;
     setTotalChunks(calculatedTotalChunks);
 
-    const startChunkIndex = currentChunk;
     const uploadStartTime = Date.now();
-    let uploadedBytesTotal = startChunkIndex * chunkSize;
-    let completedChunks = startChunkIndex;
+    const initialRunBytes = uploadedBytesRef.current;
 
-    const updateProgressMetrics = (addedBytes) => {
-      uploadedBytesTotal = Math.min(uploadedBytesTotal + addedBytes, file.size);
-      completedChunks += 1;
-      setCurrentChunk(completedChunks);
-      const percent = Math.min(Math.round((uploadedBytesTotal / (file.size || 1)) * 100), 100);
+    const markChunkCompleted = (chunkIdx, addedBytes) => {
+      if (!completedChunksRef.current.has(chunkIdx)) {
+        completedChunksRef.current.add(chunkIdx);
+        uploadedBytesRef.current = Math.min(uploadedBytesRef.current + addedBytes, file.size);
+      }
+      const doneCount = completedChunksRef.current.size;
+      setCurrentChunk(doneCount);
+      const percent = Math.min(Math.round((uploadedBytesRef.current / (file.size || 1)) * 100), 100);
       setUploadProgress(percent);
 
       const elapsedSecs = (Date.now() - uploadStartTime) / 1000;
       if (elapsedSecs > 0.1) {
-        const bytesTransferredThisRun = uploadedBytesTotal - startChunkIndex * chunkSize;
+        const bytesTransferredThisRun = Math.max(1, uploadedBytesRef.current - initialRunBytes);
         const bytesPerSec = Math.max(1, bytesTransferredThisRun / elapsedSecs);
         setUploadSpeed(`${formatBytes(bytesPerSec)}/s`);
-        const remainingBytes = Math.max(0, file.size - uploadedBytesTotal);
+        const remainingBytes = Math.max(0, file.size - uploadedBytesRef.current);
         const remainingSecs = Math.ceil(remainingBytes / bytesPerSec);
         setEtaTime(remainingSecs > 0 ? `~${remainingSecs}s left` : 'Finalizing...');
       }
     };
 
-    // Helper: Upload a single chunk index i with automatic HTTP/2 stream recovery
+    // Helper: Upload a single chunk index i with automatic HTTP/2 stream & timeout recovery
     const uploadSingleChunk = async (i) => {
+      if (completedChunksRef.current.has(i)) return true;
+
       const start = i * chunkSize;
       const end = Math.min(start + chunkSize, file.size);
       const chunkBlob = file.slice(start, end);
@@ -194,7 +199,7 @@ const FileVaultManager = () => {
           if (uploadFormat === 'raw') {
             await api.post(endpointUrl, chunkBlob, {
               headers: { 'Content-Type': 'application/octet-stream' },
-              timeout: 60000,
+              timeout: 180000,
             });
           } else if (uploadFormat === 'base64') {
             const base64Data = await blobToBase64(chunkBlob);
@@ -211,7 +216,7 @@ const FileVaultManager = () => {
                 format: 'base64',
                 description: fileDescription,
               },
-              { timeout: 60000 }
+              { timeout: 180000 }
             );
           } else {
             const formData = new FormData();
@@ -227,12 +232,12 @@ const FileVaultManager = () => {
 
             await api.post(endpointUrl, formData, {
               headers: { 'Content-Type': 'multipart/form-data' },
-              timeout: 60000,
+              timeout: 180000,
             });
           }
 
           chunkSuccess = true;
-          updateProgressMetrics(chunkBytes);
+          markChunkCompleted(i, chunkBytes);
           return true;
         } catch (retryErr) {
           const backendDetail =
@@ -249,47 +254,63 @@ const FileVaultManager = () => {
           if (isNonRetryable || uploadAttempt >= MAX_CHUNK_ATTEMPTS) {
             throw new Error(`Chunk ${i + 1} upload failed: ${backendDetail}`);
           }
-          await new Promise((res) => setTimeout(res, 1200 * uploadAttempt));
+          await new Promise((res) => setTimeout(res, 1500 * uploadAttempt));
         }
       }
       return false;
     };
 
     showToast(
-      `Turbo uploading '${file.name}' (${calculatedTotalChunks} chunks × ${effectiveChunkMB}MB, ${parallelStreams}x parallel streams)...`,
+      `Uploading '${file.name}' (${calculatedTotalChunks} chunks × ${effectiveChunkMB}MB, ${parallelStreams}x streams)...`,
       'info'
     );
 
     try {
-      // Single-chunk fast path (<= chunkSize): 1 direct request in < 1 second
       if (calculatedTotalChunks === 1) {
         await uploadSingleChunk(0);
       } else {
-        // Step 1: Run Chunk 0 first to initialize the GridFS file header
-        let nextIndex = startChunkIndex;
-        if (nextIndex === 0) {
+        // Step 1: Ensure Chunk 0 is uploaded first to initialize the GridFS file header
+        if (!completedChunksRef.current.has(0)) {
           const ok0 = await uploadSingleChunk(0);
           if (!ok0) return;
-          nextIndex = 1;
         }
 
-        // Step 2: Stream intermediate chunks (1 .. total - 2) in parallel worker pool
-        const lastIntermediateIndex = calculatedTotalChunks - 2;
-        if (nextIndex <= lastIntermediateIndex) {
-          const workerCount = Math.min(parallelStreams, lastIntermediateIndex - nextIndex + 1);
+        // Step 2: Build queue of remaining intermediate chunks (1 .. total - 2)
+        const pendingIntermediate = [];
+        for (let idx = 1; idx <= calculatedTotalChunks - 2; idx++) {
+          if (!completedChunksRef.current.has(idx)) {
+            pendingIntermediate.push(idx);
+          }
+        }
+
+        if (pendingIntermediate.length > 0) {
+          let queueCursor = 0;
+          let workerError = null;
+          const workerCount = Math.min(parallelStreams, pendingIntermediate.length);
+
           const workers = Array.from({ length: workerCount }, async () => {
-            while (nextIndex <= lastIntermediateIndex) {
-              if (cancelRef.current || pauseRef.current) return;
-              const targetIdx = nextIndex++;
-              if (targetIdx <= lastIntermediateIndex) {
-                await uploadSingleChunk(targetIdx);
+            while (queueCursor < pendingIntermediate.length) {
+              if (cancelRef.current || pauseRef.current || workerError) return;
+              const targetIdx = pendingIntermediate[queueCursor++];
+              if (targetIdx !== undefined) {
+                try {
+                  await uploadSingleChunk(targetIdx);
+                } catch (err) {
+                  workerError = err;
+                  pauseRef.current = true;
+                  return;
+                }
               }
             }
           });
-          await Promise.all(workers);
+
+          // Wait for all active parallel workers to settle before proceeding
+          await Promise.allSettled(workers);
+          if (workerError) {
+            throw workerError;
+          }
         }
 
-        // Check if user clicked Cancel or Pause during parallel phase
         if (cancelRef.current) {
           await api.post('/vault/cancel-upload', { uploadId }).catch(() => {});
           resetUploadState();
@@ -322,12 +343,25 @@ const FileVaultManager = () => {
       fetchVaultFiles();
     } catch (err) {
       console.error('Upload Error:', err);
-      await api.post('/vault/cancel-upload', { uploadId }).catch(() => {});
-      setCurrentChunk(0);
-      setUploadProgress(0);
-      activeUploadIdRef.current = null;
-      showToast(err.message || 'Error occurred during chunk upload.', 'error');
-      setUploading(false);
+      const isQuotaErr = err.message?.includes('space quota');
+      if (isQuotaErr || completedChunksRef.current.size === 0) {
+        await api.post('/vault/cancel-upload', { uploadId }).catch(() => {});
+        completedChunksRef.current.clear();
+        uploadedBytesRef.current = 0;
+        setCurrentChunk(0);
+        setUploadProgress(0);
+        activeUploadIdRef.current = null;
+        setUploading(false);
+        showToast(err.message || 'Error occurred during chunk upload.', 'error');
+      } else {
+        // Auto-pause and preserve all completed chunks so user can click Resume without losing progress!
+        pauseRef.current = true;
+        setIsPaused(true);
+        showToast(
+          `${err.message} — Progress saved at ${completedChunksRef.current.size}/${calculatedTotalChunks} chunks! Click Resume to continue.`,
+          'error'
+        );
+      }
     }
   };
 
@@ -345,7 +379,12 @@ const FileVaultManager = () => {
 
   const handleCancel = () => {
     cancelRef.current = true;
-    setUploading(false);
+    const uploadId = activeUploadIdRef.current;
+    if (uploadId) {
+      api.post('/vault/cancel-upload', { uploadId }).catch(() => {});
+    }
+    resetUploadState();
+    showToast('Upload cancelled and temporary chunks cleaned.', 'info');
   };
 
   const resetUploadState = () => {
@@ -359,6 +398,8 @@ const FileVaultManager = () => {
     setUploadSpeed('');
     setEtaTime('');
     activeUploadIdRef.current = null;
+    completedChunksRef.current.clear();
+    uploadedBytesRef.current = 0;
     pauseRef.current = false;
     cancelRef.current = false;
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -550,8 +591,9 @@ const FileVaultManager = () => {
                 className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-800 text-xs font-bold focus:ring-2 focus:ring-indigo-500 outline-none"
               >
                 <option value={1}>1x (Sequential)</option>
-                <option value={4}>4x Parallel (Recommended)</option>
-                <option value={6}>6x Max Turbo</option>
+                <option value={2}>2x Dual-Stream (Recommended for 250MB+)</option>
+                <option value={3}>3x Triple-Stream</option>
+                <option value={4}>4x Quad-Stream (High-Speed Fiber)</option>
               </select>
             </div>
 

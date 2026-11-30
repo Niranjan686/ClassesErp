@@ -215,7 +215,8 @@ router.post(
         });
       }
 
-      await ensureGridFSIndexes(db);
+      // Fire-and-forget index verification (non-blocking on hot upload path)
+      ensureGridFSIndexes(db).catch(() => {});
 
       const gridfsId = getGridfsIdForUpload(uploadId);
       activeGridfsId = gridfsId;
@@ -223,10 +224,8 @@ router.post(
       const ext = path.extname(fileName).toLowerCase();
       const safeBase = path.basename(fileName, ext).replace(/[^a-zA-Z0-9_\-\.]/g, '_');
 
-      // On first chunk (index === 0), initialize GridFS file header and trigger non-blocking orphan cleanup
+      // On first chunk (index === 0), initialize GridFS file header without blocking on collection scans
       if (index === 0) {
-        purgeOrphanedStorage(gridfsId).catch(() => {});
-
         const storedName = `vault_${Date.now()}_${safeBase}${ext}`;
         await db.collection('vault_files.files').replaceOne(
           { _id: gridfsId },
@@ -276,10 +275,8 @@ router.post(
         subIndex++;
       }
 
-      try {
-        await db.collection('vault_files.chunks').insertMany(chunkDocs, { ordered: false });
-      } catch (insertErr) {
-        // If any sub-chunk already exists from a previous retry, fallback to idempotent bulkWrite replaceOne
+      const isRetryAttempt = parseInt(req.query?.a, 10) > 1;
+      if (isRetryAttempt) {
         const bulkOps = chunkDocs.map((doc) => ({
           replaceOne: {
             filter: { files_id: doc.files_id, n: doc.n },
@@ -288,6 +285,19 @@ router.post(
           },
         }));
         await db.collection('vault_files.chunks').bulkWrite(bulkOps, { ordered: false });
+      } else {
+        try {
+          await db.collection('vault_files.chunks').insertMany(chunkDocs, { ordered: false });
+        } catch (insertErr) {
+          const bulkOps = chunkDocs.map((doc) => ({
+            replaceOne: {
+              filter: { files_id: doc.files_id, n: doc.n },
+              replacement: doc,
+              upsert: true,
+            },
+          }));
+          await db.collection('vault_files.chunks').bulkWrite(bulkOps, { ordered: false });
+        }
       }
 
       // Check if this was the final finalizing chunk
