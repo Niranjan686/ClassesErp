@@ -3,6 +3,7 @@ const router = express.Router();
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const stream = require('stream');
 const multer = require('multer');
 const mongoose = require('mongoose');
@@ -75,19 +76,47 @@ const verifySuperAdminOrToken = async (req, res, next) => {
   }
 };
 
+const GRIDFS_CHUNK_SIZE = 262144; // 256 KB (exact divisor of 0.5MB, 1MB, 2MB, 3MB chunks)
+let gridfsIndexesEnsured = false;
+
+async function ensureGridFSIndexes(db) {
+  if (gridfsIndexesEnsured || !db) return;
+  try {
+    await Promise.all([
+      db.collection('vault_files.chunks').createIndex({ files_id: 1, n: 1 }, { unique: true, background: true }),
+      db.collection('vault_files.files').createIndex({ filename: 1, uploadDate: 1 }, { background: true }),
+    ]);
+    gridfsIndexesEnsured = true;
+  } catch (_) {}
+}
+
+function getGridfsIdForUpload(uploadId) {
+  const hex24 = crypto.createHash('md5').update(`vault_gridfs_${uploadId}`).digest('hex').slice(0, 24);
+  return new mongoose.Types.ObjectId(hex24);
+}
+
 // Helper: Purge orphaned GridFS chunks and stale temp chunks
-async function purgeOrphanedStorage() {
+async function purgeOrphanedStorage(preserveGridfsId = null) {
   try {
     const db = mongoose.connection.db;
     if (!db) return;
 
-    // 1. Delete stale temp chunks older than 2 hours
-    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
-    await VaultTempChunk.deleteMany({ createdAt: { $lt: twoHoursAgo } });
+    // 1. Delete all legacy temp chunks
+    await db.collection('vaulttempchunks').deleteMany({});
 
-    // 2. Delete any GridFS chunks whose parent file document no longer exists
+    // 2. Delete any abandoned in-progress GridFS uploads older than 15 minutes
+    const fifteenMinsAgo = new Date(Date.now() - 15 * 60 * 1000);
+    await db.collection('vault_files.files').deleteMany({
+      'metadata.uploadStatus': 'uploading',
+      uploadDate: { $lt: fifteenMinsAgo },
+    });
+
+    // 3. Delete any GridFS chunks whose parent file document no longer exists
     const validFiles = await db.collection('vault_files.files').find({}, { projection: { _id: 1 } }).toArray();
     const validIds = validFiles.map((f) => f._id);
+    if (preserveGridfsId && !validIds.some((id) => id.equals(preserveGridfsId))) {
+      validIds.push(preserveGridfsId);
+    }
     await db.collection('vault_files.chunks').deleteMany({ files_id: { $nin: validIds } });
   } catch (err) {
     console.warn('Orphan storage cleanup notice:', err.message);
@@ -111,30 +140,43 @@ function resolveLocalPath(file) {
   return null;
 }
 
+// Conditional middleware: parse raw application/octet-stream directly (zero Multer overhead) or fallback to Multer for multipart/form-data
+const rawChunkParser = express.raw({ type: 'application/octet-stream', limit: '15mb' });
+const parseChunkPayload = (req, res, next) => {
+  const ct = (req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('application/octet-stream')) {
+    return rawChunkParser(req, res, next);
+  }
+  if (ct.includes('multipart/form-data')) {
+    return upload.single('chunkFile')(req, res, next);
+  }
+  return next();
+};
+
 /**
  * @route   POST /api/vault/chunk-upload
- * @desc    Receive a single file chunk. Chunks are buffered both locally and in MongoDB
- *          so multi-instance and serverless environments stay 100% in sync.
- * @access  SuperAdmin Only
+ * @desc    High-speed parallel-capable direct-to-GridFS chunk upload.
+ *          Supports raw binary (application/octet-stream), multipart/form-data, and base64 JSON.
+ * @access  SuperAdmin / Owner / Admin
  */
 router.post(
   '/chunk-upload',
-  authenticateAdmin,
-  authorizeRoles('superadmin', 'owner', 'admin'),
-  upload.single('chunkFile'),
+  verifySuperAdminOrToken,
+  parseChunkPayload,
   async (req, res) => {
     let activeGridfsId = null;
     try {
+      const meta = { ...(req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body) ? req.body : {}), ...req.query };
       const {
         uploadId,
         fileName,
         fileSize,
         chunkIndex,
         totalChunks,
+        chunkSizeBytes,
         chunkBase64,
-        format = 'binary',
         description = '',
-      } = req.body;
+      } = meta;
 
       if (!uploadId || !fileName || chunkIndex === undefined || !totalChunks) {
         return res.status(400).json({
@@ -147,9 +189,11 @@ router.post(
       const total = parseInt(totalChunks, 10);
       const totalSize = parseInt(fileSize, 10) || 0;
 
-      // Extract chunk buffer
+      // Extract chunk buffer (raw binary body, Multer multipart buffer, or Base64)
       let chunkBuffer = null;
-      if (req.file && req.file.buffer) {
+      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+        chunkBuffer = req.body;
+      } else if (req.file && req.file.buffer) {
         chunkBuffer = req.file.buffer;
       } else if (chunkBase64) {
         const cleanBase64 = chunkBase64.replace(/^data:.*?;base64,/, '');
@@ -159,178 +203,147 @@ router.post(
       if (!chunkBuffer || chunkBuffer.length === 0) {
         return res.status(400).json({
           success: false,
-          message: `Chunk ${index} contains no data. Ensure chunkFile or chunkBase64 is provided.`,
+          message: `Chunk ${index} contains no data. Ensure raw binary body, chunkFile, or chunkBase64 is provided.`,
         });
       }
 
-      // 1. For single-chunk files or intermediate chunks, persist into MongoDB temp buffer
-      //    (If index === total - 1, we keep the current chunk in memory so we don't even need to write it to VaultTempChunk first)
-      if (index < total - 1) {
-        await VaultTempChunk.findOneAndUpdate(
-          { uploadId, chunkIndex: index },
-          {
-            uploadId,
-            chunkIndex: index,
-            data: chunkBuffer,
-            size: chunkBuffer.length,
-            createdAt: new Date(),
-          },
-          { upsert: true, new: true }
-        );
+      const db = mongoose.connection.db;
+      if (!db) {
+        return res.status(503).json({
+          success: false,
+          message: 'Database connection is not ready.',
+        });
       }
 
-      // 2. Also write to local disk directory if writable
-      const sessionDir = path.join(TEMP_CHUNKS_DIR, uploadId);
-      try {
-        if (!fs.existsSync(sessionDir)) {
-          fs.mkdirSync(sessionDir, { recursive: true });
-        }
-        const chunkFilePath = path.join(sessionDir, `chunk_${index}`);
-        await fs.promises.writeFile(chunkFilePath, chunkBuffer);
-      } catch (diskErr) {
-        // Disk write failure on read-only environments is gracefully absorbed by MongoDB buffer
-      }
+      await ensureGridFSIndexes(db);
 
-      // Check if this was the last chunk
-      if (index === total - 1) {
-        // Verify all previous chunks (0 to total - 2) exist in MongoDB
-        const previousStoredCount = total > 1 ? await VaultTempChunk.countDocuments({ uploadId, chunkIndex: { $lt: total - 1 } }) : 0;
-        if (previousStoredCount < total - 1) {
-          // Store this last chunk too since earlier chunks are still in flight
-          await VaultTempChunk.findOneAndUpdate(
-            { uploadId, chunkIndex: index },
-            { uploadId, chunkIndex: index, data: chunkBuffer, size: chunkBuffer.length, createdAt: new Date() },
-            { upsert: true, new: true }
-          );
-          return res.json({
-            success: true,
-            isComplete: false,
-            message: `Chunk ${index + 1}/${total} stored. Waiting for remaining chunks.`,
-            chunkIndex: index,
-            totalChunks: total,
-            chunksReceived: previousStoredCount + 1,
-          });
-        }
+      const gridfsId = getGridfsIdForUpload(uploadId);
+      activeGridfsId = gridfsId;
 
-        // Sanitize filename & generate stored name
-        const ext = path.extname(fileName).toLowerCase();
-        const safeBase = path.basename(fileName, ext).replace(/[^a-zA-Z0-9_\-\.]/g, '_');
+      const ext = path.extname(fileName).toLowerCase();
+      const safeBase = path.basename(fileName, ext).replace(/[^a-zA-Z0-9_\-\.]/g, '_');
+
+      // On first chunk (index === 0), initialize GridFS file header and trigger non-blocking orphan cleanup
+      if (index === 0) {
+        purgeOrphanedStorage(gridfsId).catch(() => {});
+
         const storedName = `vault_${Date.now()}_${safeBase}${ext}`;
-        const finalFilePath = path.join(VAULT_DIR, storedName);
-
-        // Upload to MongoDB GridFS for permanent, serverless-proof cloud persistence
-        // Stream one chunk at a time and immediately delete each temp chunk from VaultTempChunk
-        // so peak storage is 1x file size (never 2x) and RAM usage is 1 chunk (never full file).
-        const bucket = getGridFSBucket();
-        let gridfsId = null;
-        let localWriteStream = null;
-        let localDiskSaved = false;
-
-        try {
-          localWriteStream = fs.createWriteStream(finalFilePath);
-          localWriteStream.on('error', () => {
-            localWriteStream = null;
-          });
-        } catch (_) {
-          localWriteStream = null;
-        }
-
-        if (bucket) {
-          const gridUploadStream = bucket.openUploadStream(storedName, {
+        await db.collection('vault_files.files').replaceOne(
+          { _id: gridfsId },
+          {
+            _id: gridfsId,
+            length: totalSize || chunkBuffer.length,
+            chunkSize: GRIDFS_CHUNK_SIZE,
+            uploadDate: new Date(),
+            filename: storedName,
             contentType: req.file?.mimetype || 'application/octet-stream',
             metadata: {
+              uploadId,
+              uploadStatus: 'uploading',
+              uploadChunkSize: chunkBuffer.length,
               fileName,
-              fileSize: totalSize,
+              fileSize: totalSize || chunkBuffer.length,
               uploadedBy: req.user?.id,
               description,
             },
+          },
+          { upsert: true }
+        );
+      }
+
+      // Compute exact starting 256KB GridFS sub-chunk index (n) for this upload chunk
+      const configuredChunkBytes =
+        parseInt(chunkSizeBytes, 10) ||
+        (index < total - 1
+          ? chunkBuffer.length
+          : total > 1
+            ? Math.round((totalSize - chunkBuffer.length) / (total - 1))
+            : chunkBuffer.length);
+
+      const startN = Math.floor((index * configuredChunkBytes) / GRIDFS_CHUNK_SIZE);
+
+      // Slice chunkBuffer into 256KB GridFS chunks and insert via ultra-fast unordered batch insert
+      const chunkDocs = [];
+      let subIndex = 0;
+      for (let offset = 0; offset < chunkBuffer.length; offset += GRIDFS_CHUNK_SIZE) {
+        const slice = chunkBuffer.subarray(offset, Math.min(offset + GRIDFS_CHUNK_SIZE, chunkBuffer.length));
+        const n = startN + subIndex;
+        chunkDocs.push({
+          files_id: gridfsId,
+          n,
+          data: new mongoose.mongo.Binary(slice),
+        });
+        subIndex++;
+      }
+
+      try {
+        await db.collection('vault_files.chunks').insertMany(chunkDocs, { ordered: false });
+      } catch (insertErr) {
+        // If any sub-chunk already exists from a previous retry, fallback to idempotent bulkWrite replaceOne
+        const bulkOps = chunkDocs.map((doc) => ({
+          replaceOne: {
+            filter: { files_id: doc.files_id, n: doc.n },
+            replacement: doc,
+            upsert: true,
+          },
+        }));
+        await db.collection('vault_files.chunks').bulkWrite(bulkOps, { ordered: false });
+      }
+
+      // Check if this was the final finalizing chunk
+      if (index === total - 1) {
+        const expectedGridChunks = totalSize > 0 ? Math.ceil(totalSize / GRIDFS_CHUNK_SIZE) : chunkDocs.length;
+        const actualGridChunks = await db.collection('vault_files.chunks').countDocuments({ files_id: gridfsId });
+
+        if (actualGridChunks < expectedGridChunks) {
+          return res.status(409).json({
+            success: false,
+            isComplete: false,
+            message: `Upload incomplete: received ${actualGridChunks} of ${expectedGridChunks} sub-chunks. Please retry the upload from the beginning.`,
           });
-          gridfsId = gridUploadStream.id;
-          activeGridfsId = gridfsId;
-
-          const finishPromise = new Promise((resolve, reject) => {
-            gridUploadStream.on('finish', resolve);
-            gridUploadStream.on('error', reject);
-          });
-
-          for (let i = 0; i < total; i++) {
-            let dataBuf = null;
-            if (i === total - 1) {
-              dataBuf = chunkBuffer;
-            } else {
-              const tempDoc = await VaultTempChunk.findOne({ uploadId, chunkIndex: i });
-              if (!tempDoc || !tempDoc.data) {
-                throw new Error(`Missing chunk ${i} during final assembly.`);
-              }
-              dataBuf = tempDoc.data;
-              // Immediately free temp chunk space in MongoDB before writing to GridFS
-              await VaultTempChunk.deleteOne({ _id: tempDoc._id });
-            }
-
-            if (!gridUploadStream.write(dataBuf)) {
-              await new Promise((resolve) => gridUploadStream.once('drain', resolve));
-            }
-            if (localWriteStream) {
-              localWriteStream.write(dataBuf);
-            }
-          }
-
-          gridUploadStream.end();
-          await finishPromise;
-        } else if (localWriteStream) {
-          for (let i = 0; i < total; i++) {
-            let dataBuf = null;
-            if (i === total - 1) {
-              dataBuf = chunkBuffer;
-            } else {
-              const tempDoc = await VaultTempChunk.findOne({ uploadId, chunkIndex: i });
-              if (tempDoc && tempDoc.data) {
-                dataBuf = tempDoc.data;
-                await VaultTempChunk.deleteOne({ _id: tempDoc._id });
-              }
-            }
-            if (dataBuf) localWriteStream.write(dataBuf);
-          }
         }
 
-        if (localWriteStream) {
-          try {
-            localWriteStream.end();
-            await new Promise((resolve, reject) => {
-              localWriteStream.on('finish', resolve);
-              localWriteStream.on('error', reject);
-            });
-            localDiskSaved = true;
-          } catch (diskWriteErr) {
-            console.warn('Local disk write skipped in serverless environment:', diskWriteErr.message);
-          }
-        }
+        // Retrieve or finalize the vault_files.files metadata record
+        const existingFileDoc = await db.collection('vault_files.files').findOne({ _id: gridfsId });
+        const storedName = existingFileDoc?.filename || `vault_${Date.now()}_${safeBase}${ext}`;
+        const finalSize = totalSize || chunkBuffer.length;
 
-        // Clean up any remaining temporary chunks from MongoDB and disk
-        try {
-          await VaultTempChunk.deleteMany({ uploadId });
-          if (fs.existsSync(sessionDir)) {
-            await fs.promises.rm(sessionDir, { recursive: true, force: true });
-          }
-        } catch (cleanErr) {
-          console.error('Error cleaning temporary chunks:', cleanErr);
-        }
+        await db.collection('vault_files.files').replaceOne(
+          { _id: gridfsId },
+          {
+            _id: gridfsId,
+            length: finalSize,
+            chunkSize: GRIDFS_CHUNK_SIZE,
+            uploadDate: new Date(),
+            filename: storedName,
+            contentType: existingFileDoc?.contentType || req.file?.mimetype || 'application/octet-stream',
+            metadata: {
+              uploadId,
+              uploadStatus: 'ready',
+              fileName,
+              fileSize: finalSize,
+              uploadedBy: req.user?.id,
+              description,
+            },
+          },
+          { upsert: true }
+        );
 
         // Create Mongoose record in FileVault
         const fileRecord = await FileVault.create({
           fileName,
           storedName,
-          filePath: localDiskSaved ? finalFilePath : `gridfs://${storedName}`,
-          fileSize: totalSize || (localDiskSaved ? (await fs.promises.stat(finalFilePath)).size : 0),
+          filePath: `gridfs://${storedName}`,
+          fileSize: finalSize,
           mimeType: req.file?.mimetype || 'application/octet-stream',
           extension: ext || '.bin',
           totalChunks: total,
-          chunkSize: chunkBuffer.length,
+          chunkSize: configuredChunkBytes,
           uploadFormat: chunkBase64 ? 'base64' : 'binary',
           uploadedBy: req.user?.id,
           uploadedByName: req.user?.username || req.user?.name || 'SuperAdmin',
           gridfsId,
-          storageType: bucket ? 'gridfs' : 'disk',
+          storageType: 'gridfs',
           status: 'Ready',
           description,
         });
@@ -343,7 +356,7 @@ router.post(
         });
       }
 
-      // Intermediate chunk stored successfully
+      // Intermediate chunk stored directly in GridFS
       return res.json({
         success: true,
         isComplete: false,
@@ -354,13 +367,6 @@ router.post(
       });
     } catch (err) {
       console.error('Chunk Upload Error:', err);
-      // Roll back partial GridFS stream if assembly failed mid-stream
-      if (activeGridfsId && mongoose.connection.db) {
-        try {
-          await mongoose.connection.db.collection('vault_files.chunks').deleteMany({ files_id: activeGridfsId });
-          await mongoose.connection.db.collection('vault_files.files').deleteOne({ _id: activeGridfsId });
-        } catch (_) {}
-      }
       return res.status(500).json({
         success: false,
         message: 'Failed to process file chunk.',
@@ -628,6 +634,13 @@ router.post('/cancel-upload', authenticateAdmin, authorizeRoles('superadmin', 'o
     const { uploadId } = req.body;
     if (!uploadId) {
       return res.status(400).json({ success: false, message: 'uploadId is required.' });
+    }
+
+    const db = mongoose.connection.db;
+    if (db) {
+      const gridfsId = getGridfsIdForUpload(uploadId);
+      await db.collection('vault_files.chunks').deleteMany({ files_id: gridfsId });
+      await db.collection('vault_files.files').deleteOne({ _id: gridfsId });
     }
 
     // Clean up MongoDB temp chunks
